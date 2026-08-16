@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startInterviewServer, type ResponseItem } from "./server.js";
+import { startInterviewServer, type ResponseItem } from "./server.ts";
 import interviewExtension, {
 	buildAnsweredAgentResponseItems,
 	createGenerateContext,
@@ -17,8 +17,271 @@ import interviewExtension, {
 	parseReviewedQuestionUpdate,
 	selectGenerateModels,
 	buildAskModelsData,
-} from "./index.js";
-import { validateQuestions, type Question } from "./schema.js";
+	openLinuxUrl,
+	openOrcaUrl,
+	shouldAttemptGlimpse,
+	describeGlimpseUnavailable,
+} from "./index.ts";
+import { validateQuestions, type Question } from "./schema.ts";
+import { assertValidLauncher, loadSettings } from "./settings.ts";
+
+const fetch: typeof globalThis.fetch = (input, init) => {
+	const headers = new Headers(init?.headers);
+	headers.set("Connection", "close");
+	return globalThis.fetch(input, { ...init, headers });
+};
+
+describe("openLinuxUrl", () => {
+	const url = "http://127.0.0.1:1234/interview";
+
+	it("tries default launchers in order before the observable fallback", async () => {
+		const launches: string[] = [];
+		let fallback: { command: string; args: string[]; timeout: number | undefined } | undefined;
+
+		await openLinuxUrl(
+			{
+				exec: async (command, args, options) => {
+					fallback = { command, args, timeout: options?.timeout };
+					return { stdout: "", stderr: "", code: 0, killed: false };
+				},
+			},
+			url,
+			undefined,
+			async (command, args) => {
+				launches.push(`${command} ${args.join(" ")}`);
+				throw new Error("not available");
+			},
+		);
+
+		expect(launches).toEqual([
+			`xdg-open ${url}`,
+			`sensible-browser ${url}`,
+			`gio open ${url}`,
+		]);
+		expect(fallback).toEqual({ command: "xdg-open", args: [url], timeout: 5000 });
+	});
+
+	it("uses only the configured browser before its Pi exec fallback", async () => {
+		const launches: string[] = [];
+		const execs: string[] = [];
+
+		await openLinuxUrl(
+			{
+				exec: async (command, args) => {
+					execs.push(`${command} ${args.join(" ")}`);
+					return { stdout: "", stderr: "", code: 0, killed: false };
+				},
+			},
+			url,
+			"firefox",
+			async (command, args) => {
+				launches.push(`${command} ${args.join(" ")}`);
+				throw new Error("not available");
+			},
+		);
+
+		expect(launches).toEqual([`firefox ${url}`]);
+		expect(execs).toEqual([`firefox ${url}`]);
+	});
+
+	it("uses Pi exec after asynchronous detached launch failures", async () => {
+		let usedFallback = false;
+
+		await openLinuxUrl(
+			{
+				exec: async () => {
+					usedFallback = true;
+					return { stdout: "", stderr: "", code: 0, killed: false };
+				},
+			},
+			url,
+			undefined,
+			async () => {
+				await Promise.resolve();
+				throw new Error("ENOENT");
+			},
+		);
+
+		expect(usedFallback).toBe(true);
+	});
+
+	it("aggregates launcher and killed nonzero Pi exec failures", async () => {
+		await expect(
+			openLinuxUrl(
+				{
+					exec: async () => ({
+						stdout: "stdout detail",
+						stderr: "stderr detail",
+						code: 7,
+						killed: true,
+					}),
+				},
+				url,
+				undefined,
+				async (command) => {
+					throw new Error(`${command} missing`);
+				},
+			),
+		).rejects.toThrow(
+			/xdg-open missing.*sensible-browser missing.*gio missing.*killed \(exit code 7\).*stderr detail.*stdout detail/s,
+		);
+	});
+});
+
+describe("openOrcaUrl", () => {
+	const url = "http://127.0.0.1:1234/interview";
+	const cwd = "/Users/example/project";
+
+	it("creates and focuses an Orca browser tab in the current worktree", async () => {
+		const calls: { command: string; args: string[]; cwd: string | undefined; timeout: number | undefined }[] = [];
+
+		await openOrcaUrl(
+			{
+				exec: async (command, args, options) => {
+					calls.push({ command, args, cwd: options?.cwd, timeout: options?.timeout });
+					if (args[1] === "create") {
+						return {
+							stdout: JSON.stringify({ result: { browserPageId: "page-123" } }),
+							stderr: "",
+							code: 0,
+							killed: false,
+						};
+					}
+					return { stdout: "", stderr: "", code: 0, killed: false };
+				},
+			},
+			url,
+			cwd,
+		);
+
+		expect(calls).toEqual([
+			{
+				command: "orca",
+				args: ["tab", "create", "--url", url, "--json"],
+				cwd,
+				timeout: 60_000,
+			},
+			{
+				command: "orca",
+				args: ["tab", "switch", "--page", "page-123", "--focus"],
+				cwd,
+				timeout: undefined,
+			},
+		]);
+	});
+
+	it("rejects a tab creation response without a page id before switching", async () => {
+		let calls = 0;
+		await expect(openOrcaUrl(
+			{
+				exec: async () => {
+					calls += 1;
+					return { stdout: "{}", stderr: "", code: 0, killed: false };
+				},
+			},
+			url,
+			cwd,
+		)).rejects.toThrow("orca tab create returned no browserPageId: {}");
+		expect(calls).toBe(1);
+	});
+
+	it("surfaces a tab focus failure", async () => {
+		let calls = 0;
+		await expect(openOrcaUrl(
+			{
+				exec: async () => {
+					calls += 1;
+					return calls === 1
+						? {
+							stdout: JSON.stringify({ result: { browserPageId: "page-123" } }),
+							stderr: "",
+							code: 0,
+							killed: false,
+						}
+						: { stdout: "", stderr: "worktree unavailable", code: 1, killed: false };
+				},
+			},
+			url,
+			cwd,
+		)).rejects.toThrow("orca tab switch: exit code 1: worktree unavailable");
+	});
+});
+
+describe("shouldAttemptGlimpse", () => {
+	it("attempts Glimpse in auto mode and when explicitly selected", () => {
+		expect(shouldAttemptGlimpse(undefined, "darwin", false)).toBe(true);
+		expect(shouldAttemptGlimpse("glimpse", "darwin", false)).toBe(true);
+	});
+
+	it("never attempts Glimpse for the explicit browser and orca launchers", () => {
+		expect(shouldAttemptGlimpse("browser", "darwin", false)).toBe(false);
+		expect(shouldAttemptGlimpse("orca", "darwin", false)).toBe(false);
+	});
+
+	it("skips Glimpse off macOS and in remote sessions", () => {
+		expect(shouldAttemptGlimpse(undefined, "linux", false)).toBe(false);
+		expect(shouldAttemptGlimpse("glimpse", "darwin", true)).toBe(false);
+	});
+});
+
+describe("assertValidLauncher", () => {
+	it("accepts an absent setting and every supported launcher", () => {
+		expect(() => assertValidLauncher(undefined)).not.toThrow();
+		expect(() => assertValidLauncher("glimpse")).not.toThrow();
+		expect(() => assertValidLauncher("browser")).not.toThrow();
+		expect(() => assertValidLauncher("orca")).not.toThrow();
+	});
+
+	it("rejects unsupported values instead of silently selecting auto behavior", () => {
+		expect(() => assertValidLauncher("orc")).toThrow(
+			'interview.launcher must be one of: glimpse, browser, orca (received "orc")',
+		);
+		expect(() => assertValidLauncher(null)).toThrow("(received null)");
+	});
+});
+
+describe("loadSettings", () => {
+	function writeSettings(interview: unknown): string {
+		const dir = mkdtempSync(join(tmpdir(), "pi-interview-settings-"));
+		const file = join(dir, "settings.json");
+		writeFileSync(file, JSON.stringify({ interview }));
+		return file;
+	}
+
+	it("reads interview settings and rejects an unsupported launcher", () => {
+		expect(loadSettings(writeSettings({ launcher: "orca", timeout: 90 }))).toMatchObject({
+			launcher: "orca",
+			timeout: 90,
+		});
+		expect(() => loadSettings(writeSettings({ launcher: "orc" }))).toThrow(
+			"interview.launcher must be one of: glimpse, browser, orca",
+		);
+	});
+
+	it("returns empty settings when the file is missing", () => {
+		expect(loadSettings(join(tmpdir(), "pi-interview-settings-missing", "settings.json"))).toEqual({});
+	});
+});
+
+describe("describeGlimpseUnavailable", () => {
+	it("prefers a captured failure over the generic causes", () => {
+		expect(describeGlimpseUnavailable("glimpseui import: boom", "darwin", false)).toBe(
+			"Glimpse launcher unavailable: glimpseui import: boom",
+		);
+	});
+
+	it("distinguishes platform, remote session, and missing package causes", () => {
+		expect(describeGlimpseUnavailable(null, "linux", false)).toBe(
+			"Glimpse launcher unavailable: requires macOS",
+		);
+		expect(describeGlimpseUnavailable(null, "darwin", true)).toBe(
+			"Glimpse launcher unavailable: skipped for remote ssh/mosh sessions",
+		);
+		expect(describeGlimpseUnavailable(null, "darwin", false)).toBe(
+			"Glimpse launcher unavailable: install the glimpseui package",
+		);
+	});
+});
 
 describe("selectGenerateModels", () => {
 	const configured = { provider: "anthropic", id: "claude-haiku-4-5" };
@@ -85,7 +348,6 @@ describe("extractGenerateResponseText", () => {
 		expect(() =>
 			extractGenerateResponseText("openai/gpt-5.4", {
 				stopReason: "stop",
-				errorMessage: undefined,
 				content: [],
 			}),
 		).toThrow("openai/gpt-5.4 returned no text response");
@@ -491,6 +753,77 @@ describe("tool registration", () => {
 		expect(registeredTool).toBeDefined();
 		expect(typeof registeredTool?.promptSnippet).toBe("string");
 		expect((registeredTool?.promptSnippet as string).length).toBeGreaterThan(0);
+	});
+});
+
+describe("server binding", () => {
+	it("scans forward when the first low port is already in use", async () => {
+		const first = await startInterviewServer(
+			{
+				questions: { title: "First", questions: [{ id: "q", type: "text", question: "Q?" }] },
+				sessionToken: "first-token",
+				sessionId: "first-session",
+				cwd: process.cwd(),
+				timeout: 600,
+			},
+			{ onSubmit: () => {}, onCancel: () => {} },
+		);
+		try {
+			const second = await startInterviewServer(
+				{
+					questions: { title: "Second", questions: [{ id: "q", type: "text", question: "Q?" }] },
+					sessionToken: "second-token",
+					sessionId: "second-session",
+					cwd: process.cwd(),
+					timeout: 600,
+				},
+				{ onSubmit: () => {}, onCancel: () => {} },
+			);
+			try {
+				expect(second.port).not.toBe(first.port);
+				expect(second.port).toBeGreaterThanOrEqual(8377);
+				expect(second.port).toBeLessThanOrEqual(8396);
+			} finally {
+				second.close();
+			}
+		} finally {
+			first.close();
+		}
+	});
+});
+
+describe("image upload boundaries", () => {
+	it.each(["/submit", "/save"])("rejects non-attachment images for choice questions on %s", async (pathname) => {
+		const handle = await startInterviewServer(
+			{
+				questions: {
+					title: "Image boundary",
+					questions: [{ id: "choice", type: "single", question: "Pick one", options: ["A"] }],
+				},
+				sessionToken: "image-boundary-token",
+				sessionId: `image-boundary-${pathname.slice(1)}`,
+				cwd: process.cwd(),
+				timeout: 600,
+			},
+			{ onSubmit: () => {}, onCancel: () => {} },
+		);
+		try {
+			const response = await fetch(new URL(pathname, handle.url), {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					token: "image-boundary-token",
+					responses: [{ id: "choice", value: { option: "A" } }],
+					images: [{ id: "choice", filename: "test.png", mimeType: "image/png", data: "" }],
+				}),
+			});
+			const result = await response.json();
+
+			expect(response.status).toBe(400);
+			expect(result).toMatchObject({ error: "Image uploads require an image question", field: "choice" });
+		} finally {
+			handle.close();
+		}
 	});
 });
 

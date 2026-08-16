@@ -66,6 +66,7 @@
   const timers = {
     save: null,
     countdown: null,
+    countdownDisplay: null,
     expiration: null,
     heartbeat: null,
     queuePoll: null,
@@ -77,6 +78,19 @@
       window.close();
     }
   }
+
+  let completionPending = false;
+  function showCloseFallback() {
+    const note = successOverlay.querySelector("p");
+    if (note) {
+      note.textContent = "Responses submitted - you can close this page and return to the terminal.";
+    }
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (completionPending && !document.hidden) {
+      showCloseFallback();
+    }
+  });
 
   let filePickerOpen = false;
   const CLOSE_DELAY = 10;
@@ -112,41 +126,59 @@
 
   function startCountdownDisplay() {
     if (!countdownBadge || timeout <= 0) return;
-    
+
     const expandThreshold = 120;
     const urgentThreshold = 30;
     session.countdownEndTime = Date.now() + (timeout * 1000);
-    
+
     countdownBadge.classList.remove("hidden");
     countdownBadge.classList.add("minimal");
-    
+
     if (session.tickLoopRunning) return;
     session.tickLoopRunning = true;
-    
+
     const tick = () => {
       const now = Date.now();
-      const remaining = Math.max(0, Math.ceil((session.countdownEndTime - now) / 1000));
-      
+      const millisecondsLeft = session.countdownEndTime - now;
+      const remaining = Math.max(0, Math.ceil(millisecondsLeft / 1000));
+
       updateCountdownBadge(remaining, timeout);
-      
+
       if (remaining <= expandThreshold) {
         countdownBadge.classList.remove("minimal");
       }
-      
+
       if (remaining <= urgentThreshold) {
         countdownBadge.classList.add("urgent");
       } else {
         countdownBadge.classList.remove("urgent");
       }
-      
+
       if (remaining > 0 && !session.expired) {
-        requestAnimationFrame(tick);
+        const untilNextSecond = millisecondsLeft - ((remaining - 1) * 1000);
+        timers.countdownDisplay = setTimeout(tick, Math.max(16, Math.min(1000, untilNextSecond + 1)));
       } else {
+        timers.countdownDisplay = null;
         session.tickLoopRunning = false;
       }
     };
-    
-    requestAnimationFrame(tick);
+
+    tick();
+  }
+
+  function scheduleExpirationCheck() {
+    const check = () => {
+      const remaining = session.countdownEndTime - Date.now();
+      if (remaining > 0 && !session.expired) {
+        timers.expiration = setTimeout(check, remaining);
+        return;
+      }
+      timers.expiration = null;
+      if (!session.expired) showSessionExpired();
+    };
+
+    if (timers.expiration) clearTimeout(timers.expiration);
+    timers.expiration = setTimeout(check, Math.max(0, session.countdownEndTime - Date.now()));
   }
 
   function refreshCountdown() {
@@ -154,20 +186,17 @@
     session.countdownEndTime = Date.now() + (timeout * 1000);
     countdownBadge?.classList.add("minimal");
     countdownBadge?.classList.remove("urgent");
-    
-    if (timers.expiration) {
-      clearTimeout(timers.expiration);
-    }
-    timers.expiration = setTimeout(() => {
-      showSessionExpired();
-    }, timeout * 1000);
   }
 
   function showSessionExpired() {
     if (session.expired) return;
     session.expired = true;
     session.tickLoopRunning = false;
-    
+    if (timers.countdownDisplay) {
+      clearTimeout(timers.countdownDisplay);
+      timers.countdownDisplay = null;
+    }
+
     submitBtn.disabled = true;
     countdownBadge?.classList.add("hidden");
     
@@ -3686,9 +3715,17 @@
       }
 
       successOverlay.classList.remove("hidden");
+      completionPending = true;
+      setTimeout(() => closeWindow(), 800);
+      // In-app browsers (Moshi) and tabs we didn't open ignore window.close().
+      // If we're still here after the close attempt, tell the user the ball is
+      // back in the terminal. The visibility listener handles pages that were
+      // backgrounded when this timer fired.
       setTimeout(() => {
-        closeWindow();
-      }, 800);
+        if (!document.hidden) {
+          showCloseFallback();
+        }
+      }, 1200);
     } catch (err) {
       if (isNetworkError(err)) {
         showSessionExpired();
@@ -3825,9 +3862,7 @@
       
       if (timeout > 0) {
         startCountdownDisplay();
-        timers.expiration = setTimeout(() => {
-          showSessionExpired();
-        }, timeout * 1000);
+        scheduleExpirationCheck();
       }
     });
 
@@ -3846,10 +3881,8 @@
     }, true);
     if (timeout > 0) {
       startCountdownDisplay();
-      timers.expiration = setTimeout(() => {
-        showSessionExpired();
-      }, timeout * 1000);
-      
+      scheduleExpirationCheck();
+
       ["click", "keydown", "input", "change"].forEach(event => {
         formEl.addEventListener(event, refreshCountdown, { passive: true });
       });

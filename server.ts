@@ -2,11 +2,11 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { tmpdir, homedir } from "node:os";
 import { join, dirname, basename, resolve } from "node:path";
-import { readFileSync, existsSync, mkdirSync, readdirSync, unlinkSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync, existsSync, mkdirSync, readdirSync, unlinkSync, renameSync, writeFileSync, chmodSync } from "node:fs";
 import { mkdir, writeFile, copyFile } from "node:fs/promises";
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { getOptionLabel, type Question, type QuestionsFile, type MediaBlock, type OptionValue } from "./schema.js";
+import { getOptionLabel, type Question, type QuestionsFile, type MediaBlock, type OptionValue } from "./schema.ts";
 
 function getGitBranch(cwd: string): string | null {
 	try {
@@ -88,7 +88,9 @@ function listSessions(): SessionEntry[] {
 function writeSessions(data: SessionsFile): void {
 	ensurePiDir();
 	const tempFile = SESSIONS_FILE + ".tmp";
-	writeFileSync(tempFile, JSON.stringify(data, null, 2));
+	writeFileSync(tempFile, JSON.stringify(data, null, 2), { mode: 0o600 });
+	// writeFileSync's mode only applies on creation; a pre-existing .tmp keeps its old mode.
+	chmodSync(tempFile, 0o600);
 	renameSync(tempFile, SESSIONS_FILE);
 }
 
@@ -258,6 +260,7 @@ export interface InterviewServerCallbacks {
 export interface InterviewServerHandle {
 	server: http.Server;
 	url: string;
+	port: number;
 	close: () => void;
 }
 
@@ -544,14 +547,28 @@ function normalizeChoiceResponseValue(value: unknown): ChoiceResponseValue | nul
 
 function cloneResponseValue(value: ResponseValue): ResponseValue {
 	if (Array.isArray(value)) {
-		return value.map((item) => isChoiceResponseValue(item)
-			? { ...item }
-			: item);
+		if (value.every((item): item is string => typeof item === "string")) {
+			return [...value];
+		}
+		if (value.every(isChoiceResponseValue)) {
+			return value.map((item) => ({ ...item }));
+		}
+		throw new Error("Invalid mixed response array");
 	}
 	if (isChoiceResponseValue(value)) {
 		return { ...value };
 	}
 	return value;
+}
+
+function appendImagePath(value: ResponseValue, imagePath: string): string | string[] {
+	if (typeof value === "string") {
+		return value === "" ? imagePath : [value, imagePath];
+	}
+	if (Array.isArray(value) && value.every((item): item is string => typeof item === "string")) {
+		return [...value, imagePath];
+	}
+	throw new Error("Invalid image response value");
 }
 
 function normalizeResponseItem(
@@ -696,10 +713,10 @@ function normalizeSavedOptionInsights(input: unknown): SavedOptionInsight[] {
 			optionText: raw.optionText,
 			prompt: raw.prompt,
 			summary: raw.summary,
-			bullets: bullets && bullets.length > 0 ? bullets : undefined,
-			suggestedText: typeof raw.suggestedText === "string" ? raw.suggestedText : undefined,
-			modelUsed: typeof raw.modelUsed === "string" ? raw.modelUsed : raw.modelUsed === null ? null : undefined,
-			createdAt: typeof raw.createdAt === "string" ? raw.createdAt : undefined,
+			...(bullets && bullets.length > 0 ? { bullets } : {}),
+			...(typeof raw.suggestedText === "string" ? { suggestedText: raw.suggestedText } : {}),
+			...(typeof raw.modelUsed === "string" || raw.modelUsed === null ? { modelUsed: raw.modelUsed } : {}),
+			...(typeof raw.createdAt === "string" ? { createdAt: raw.createdAt } : {}),
 		});
 	}
 	return normalized;
@@ -1038,7 +1055,9 @@ function renderQuestionsHtml(
 			if (!value || (Array.isArray(value) && value.length === 0)) {
 				answerHtml = '<div class="saved-answer empty">(no answer)</div>';
 			} else if (q.type === "image") {
-				const paths = Array.isArray(value) ? value : [value];
+				const paths = Array.isArray(value)
+					? value.filter((item): item is string => typeof item === "string")
+					: typeof value === "string" ? [value] : [];
 				answerHtml = `<div class="saved-images">${paths
 					.map((p) => `<img src="${escapeHtml(p)}" alt="uploaded image">`)
 					.join("")}</div>`;
@@ -1426,7 +1445,14 @@ export async function startInterviewServer(
 	const server = http.createServer(async (req, res) => {
 		try {
 			const method = req.method || "GET";
-			const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+			const hostHeader = req.headers.host;
+			const url = new URL(req.url || "/", `http://${hostHeader || "127.0.0.1"}`);
+			// This closes DNS rebinding: a rebound request carries the attacker's Host.
+			const isAllowedHost = url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "::1" || url.hostname === "[::1]";
+			if (hostHeader !== undefined && !isAllowedHost) {
+				sendText(res, 403, "Invalid host");
+				return;
+			}
 			log(verbose, `${method} ${url.pathname}`);
 
 			const parseBodyOrRespond = async (): Promise<unknown | null> => {
@@ -1443,7 +1469,37 @@ export async function startInterviewServer(
 				}
 			};
 
+			// Discovery probes (e.g. Moshi's moshi-hook) check whether a listener speaks HTTP,
+			// commonly via HEAD. Answer 200 with headers only: no token logic, no heartbeat,
+			// nothing for the abandon watchdog - just "an HTTP server lives here".
+			if (method === "HEAD" && url.pathname === "/") {
+				res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+				res.end();
+				return;
+			}
+
 			if (method === "GET" && url.pathname === "/") {
+				// Loopback is the trust boundary: anything on this machine could read the
+				// token from the sessions file anyway. Redirecting lets tokenless local opens
+				// (e.g. Moshi's browser preview over its SSH forward) land on the form.
+				const remoteAddr = req.socket.remoteAddress;
+				const isLoopback = remoteAddr === "127.0.0.1" || remoteAddr === "::1" || remoteAddr === "::ffff:127.0.0.1";
+				if (!url.searchParams.has("session") && isLoopback) {
+					// A 200 shell instead of a 302: discovery scanners (moshi-hook) only list
+					// servers whose GET / returns 200, and the <title> becomes the picker row.
+					// Server-side stateless (no heartbeat, nothing arms the abandon watchdog);
+					// the embedded token is safe cross-origin: no CORS headers, and rebinding
+					// is blocked by the Host allowlist above.
+					const title = questions.title || "Interview";
+					const dest = `/?session=${encodeURIComponent(sessionToken)}`;
+					res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+					res.end(
+						`<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>` +
+							`<noscript><meta http-equiv="refresh" content="0;url=${dest}"></noscript></head>` +
+							`<body><script>location.replace(${JSON.stringify(dest)});</script></body></html>`,
+					);
+					return;
+				}
 				if (!validateTokenQuery(url, sessionToken, res)) return;
 				touchHeartbeat();
 				const inlineData = safeInlineJSON({
@@ -1658,6 +1714,10 @@ export async function startInterviewServer(
 						sendJson(res, 400, { ok: false, error: questionCheck.error, field: image.id });
 						return;
 					}
+					if (!image.isAttachment && questionCheck.question.type !== "image") {
+						sendJson(res, 400, { ok: false, error: "Image uploads require an image question", field: image.id });
+						return;
+					}
 
 					if (
 						typeof image.filename !== "string" ||
@@ -1681,13 +1741,7 @@ export async function startInterviewServer(
 							}
 						} else {
 							if (existing) {
-								if (Array.isArray(existing.value)) {
-									existing.value.push(filepath);
-								} else if (existing.value === "") {
-									existing.value = filepath;
-								} else {
-									existing.value = [existing.value, filepath];
-								}
+								existing.value = appendImagePath(existing.value, filepath);
 							} else {
 								responses.push({ id: image.id, value: filepath });
 							}
@@ -1748,6 +1802,19 @@ export async function startInterviewServer(
 					return;
 				}
 
+				for (const image of imagesInput) {
+					if (!image || typeof image.id !== "string") continue;
+					const questionCheck = ensureQuestionId(image.id, questionById);
+					if (questionCheck.ok === false) {
+						sendJson(res, 400, { ok: false, error: questionCheck.error, field: image.id });
+						return;
+					}
+					if (!image.isAttachment && questionCheck.question.type !== "image") {
+						sendJson(res, 400, { ok: false, error: "Image uploads require an image question", field: image.id });
+						return;
+					}
+				}
+
 				const snapshotBaseDir = options.snapshotDir ?? SNAPSHOTS_DIR;
 
 				// Build folder name: {title}-{project}-{branch}-{timestamp}[-submitted]
@@ -1769,7 +1836,7 @@ export async function startInterviewServer(
 				const savedResponses: ResponseItem[] = normalizedResponses.responses.map((response) => ({
 					...response,
 					value: cloneResponseValue(response.value),
-					attachments: response.attachments ? [...response.attachments] : undefined,
+					...(response.attachments ? { attachments: [...response.attachments] } : {}),
 				}));
 
 				// Process uploaded images - save to images/ subfolder
@@ -1792,13 +1859,7 @@ export async function startInterviewServer(
 								}
 							} else {
 								if (existing) {
-									if (Array.isArray(existing.value)) {
-										existing.value.push(relPath);
-									} else if (existing.value === "") {
-										existing.value = relPath;
-									} else {
-										existing.value = [existing.value, relPath];
-									}
+									existing.value = appendImagePath(existing.value, relPath);
 								} else {
 									savedResponses.push({ id: image.id, value: relPath });
 								}
@@ -1870,7 +1931,7 @@ export async function startInterviewServer(
 				}
 
 				const question = questionById.get(payload.questionId);
-				if (!question || (question.type !== "single" && question.type !== "multi")) {
+				if (!question || (question.type !== "single" && question.type !== "multi") || !question.options) {
 					sendJson(res, 400, { ok: false, error: "Invalid question for generation" });
 					return;
 				}
@@ -1899,7 +1960,7 @@ export async function startInterviewServer(
 					const storedQuestion = questions.questions.find((q) => q.id === payload.questionId);
 					let nextOptionKeys = optionKeysByQuestion[payload.questionId] ?? [];
 					let appliedOptions: OptionValue[] = [];
-					if (storedQuestion) {
+					if (storedQuestion?.options) {
 						if (mode === "review" && reviewedQuestion && uniqueOptions.length > 0) {
 							const previousOptions = [...storedQuestion.options];
 							const previousKeys = [...(optionKeysByQuestion[payload.questionId] ?? [])];
@@ -2022,12 +2083,32 @@ export async function startInterviewServer(
 	});
 
 	return new Promise((resolve, reject) => {
-		const onError = (err: Error) => {
+		// moshi-hook's discovery ignores listeners in the ephemeral range, so a random
+		// OS-assigned port makes the form invisible to Moshi's browser preview. Prefer a
+		// low base port and scan forward on collision (keeps concurrent interviews working),
+		// falling back to ephemeral. Predictable ports are safe here: the Host allowlist
+		// blocks DNS rebinding and every stateful route still requires the session token.
+		const candidates: number[] = [];
+		if (port !== undefined) {
+			candidates.push(port);
+		} else {
+			for (let p = 8377; p < 8397; p++) candidates.push(p);
+			candidates.push(0);
+		}
+		let attempt = 0;
+
+		const onError = (err: NodeJS.ErrnoException) => {
+			server.off("listening", onListening);
+			attempt++;
+			if (err.code === "EADDRINUSE" && attempt < candidates.length) {
+				server.once("error", onError);
+				server.listen(candidates[attempt], "127.0.0.1", onListening);
+				return;
+			}
 			reject(new Error(`Failed to start server: ${err.message}`));
 		};
 
-		server.once("error", onError);
-		server.listen(port ?? 0, "127.0.0.1", () => {
+		const onListening = () => {
 			server.off("error", onError);
 			const addr = server.address();
 			if (!addr || typeof addr === "string") {
@@ -2066,6 +2147,7 @@ export async function startInterviewServer(
 			resolve({
 				server,
 				url,
+				port: addr.port,
 				close: () => {
 					try {
 						markCompleted();
@@ -2074,6 +2156,9 @@ export async function startInterviewServer(
 					} catch {}
 				},
 			});
-		});
+		};
+
+		server.once("error", onError);
+		server.listen(candidates[0], "127.0.0.1", onListening);
 	});
 }

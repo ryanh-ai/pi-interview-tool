@@ -1,12 +1,13 @@
 import { Type } from "typebox";
-import { StringEnum, complete, type Api, type AssistantMessage, type Model } from "@mariozechner/pi-ai";
-import { Text } from "@mariozechner/pi-tui";
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import { StringEnum, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
+import { Text } from "@earendil-works/pi-tui";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import * as path from "node:path";
 import * as os from "node:os";
+import * as net from "node:net";
 import * as fs from "node:fs";
 import { randomUUID } from "node:crypto";
-import { execSync, execFileSync } from "node:child_process";
+import { execSync, execFile, execFileSync, spawn as spawnProcess } from "node:child_process";
 import { createRequire } from "node:module";
 import {
 	startInterviewServer,
@@ -17,9 +18,9 @@ import {
 	type SavedOptionInsight,
 	type AskModelOption,
 	type OptionInsightResult,
-} from "./server.js";
-import { getOptionLabel, isRichOption, validateQuestions, sanitizeLLMJSON, type OptionValue, type Question, type QuestionsFile } from "./schema.js";
-import { loadSettings, type InterviewThemeSettings } from "./settings.js";
+} from "./server.ts";
+import { getOptionLabel, isRichOption, validateQuestions, sanitizeLLMJSON, type OptionValue, type Question, type QuestionsFile } from "./schema.ts";
+import { loadSettings, type InterviewSettings, type InterviewThemeSettings } from "./settings.ts";
 
 interface GlimpseWindow {
 	on(event: "closed", handler: () => void): void;
@@ -27,6 +28,9 @@ interface GlimpseWindow {
 }
 
 let glimpseOpen: ((html: string, opts: Record<string, unknown>) => GlimpseWindow) | null | undefined;
+// Retains why a resolved glimpseui module failed to load, so an explicit "glimpse" launcher
+// can report a broken install instead of a missing one.
+let glimpseLoadError: string | null = null;
 
 function findGlimpseMjs(): string | null {
 	// Local node_modules
@@ -40,6 +44,12 @@ function findGlimpseMjs(): string | null {
 		const entry = path.join(globalRoot, "glimpseui", "src", "glimpse.mjs");
 		if (fs.existsSync(entry)) return entry;
 	} catch {}
+	// Global pnpm install
+	try {
+		const pnpmGlobal = execFileSync("pnpm", ["root", "-g"], { encoding: "utf-8" }).trim();
+		const entry = path.join(pnpmGlobal, "glimpseui", "src", "glimpse.mjs");
+		if (fs.existsSync(entry)) return entry;
+	} catch {}
 	return null;
 }
 
@@ -50,7 +60,9 @@ async function getGlimpseOpen() {
 		try {
 			glimpseOpen = (await import(resolved)).open;
 			return glimpseOpen;
-		} catch {}
+		} catch (error) {
+			glimpseLoadError = describeLaunchFailure("glimpseui import", error);
+		}
 	}
 	glimpseOpen = null;
 	return glimpseOpen;
@@ -63,7 +75,8 @@ function escapeHtml(str: string): string {
 function openInGlimpse(
 	open: (html: string, opts: Record<string, unknown>) => GlimpseWindow,
 	url: string,
-	title?: string,
+	title: string | undefined,
+	floating: boolean,
 ): GlimpseWindow {
 	const safeTitle = escapeHtml(title || "Interview");
 	const shellHTML = `<!DOCTYPE html>
@@ -78,7 +91,34 @@ function openInGlimpse(
 		width: 800,
 		height: 700,
 		title: title || "Interview",
+		floating,
 	});
+}
+
+// Glimpse is attempted in auto mode (no launcher configured) and when explicitly selected;
+// explicit "browser" and "orca" must never open a Glimpse window. A Glimpse window opened on
+// a remote host display is unwatched and closing it cancels the interview, so definite ssh/mosh
+// sessions never use it.
+export function shouldAttemptGlimpse(
+	launcher: InterviewSettings["launcher"],
+	platform: string,
+	remoteSession: boolean,
+): boolean {
+	if (launcher === "browser" || launcher === "orca") return false;
+	return platform === "darwin" && !remoteSession;
+}
+
+// An explicit "glimpse" launcher reports why the window could not open rather than quietly
+// using a browser, so a broken install is distinguishable from a missing or ineligible one.
+export function describeGlimpseUnavailable(
+	failure: string | null,
+	platform: string,
+	remoteSession: boolean,
+): string {
+	if (failure) return `Glimpse launcher unavailable: ${failure}`;
+	if (platform !== "darwin") return "Glimpse launcher unavailable: requires macOS";
+	if (remoteSession) return "Glimpse launcher unavailable: skipped for remote ssh/mosh sessions";
+	return "Glimpse launcher unavailable: install the glimpseui package";
 }
 
 function formatTimeAgo(timestamp: number): string {
@@ -89,6 +129,115 @@ function formatTimeAgo(timestamp: number): string {
 	if (minutes < 60) return minutes === 1 ? "1 minute ago" : `${minutes} minutes ago`;
 	const hours = Math.floor(minutes / 60);
 	return hours === 1 ? "1 hour ago" : `${hours} hours ago`;
+}
+
+type DetachedLauncher = (command: string, args: string[]) => Promise<void>;
+
+const LINUX_BROWSER_EXEC_TIMEOUT_MS = 5000;
+
+function spawnDetached(command: string, args: string[]): Promise<void> {
+	return new Promise((resolve, reject) => {
+		const child = spawnProcess(command, args, {
+			detached: true,
+			shell: false,
+			stdio: "ignore",
+		});
+		child.once("spawn", () => {
+			child.unref();
+			resolve();
+		});
+		child.once("error", reject);
+	});
+}
+
+function describeLaunchFailure(command: string, error: unknown): string {
+	const message = error instanceof Error ? error.message : String(error);
+	return `${command}: ${message}`;
+}
+
+function describeExecFailure(command: string, result: Awaited<ReturnType<ExtensionAPI["exec"]>>): string {
+	const status = result.killed ? `killed (exit code ${result.code})` : `exit code ${result.code}`;
+	const output = [result.stderr, result.stdout].filter(Boolean).join("\n");
+	return `${command}: ${status}${output ? `: ${output}` : ""}`;
+}
+
+function assertExecSucceeded(command: string, result: Awaited<ReturnType<ExtensionAPI["exec"]>>): void {
+	if (result.code !== 0 || result.killed) {
+		throw new Error(describeExecFailure(command, result));
+	}
+}
+
+export async function openOrcaUrl(
+	pi: Pick<ExtensionAPI, "exec">,
+	url: string,
+	cwd: string,
+): Promise<void> {
+	const createResult = await pi.exec(
+		"orca",
+		["tab", "create", "--url", url, "--json"],
+		{ timeout: 60_000, cwd },
+	);
+	assertExecSucceeded("orca tab create", createResult);
+
+	let output: unknown;
+	try {
+		output = JSON.parse(createResult.stdout);
+	} catch (error) {
+		const reason = error instanceof Error ? error.message : String(error);
+		throw new Error(`orca tab create returned invalid JSON: ${reason}`);
+	}
+	const result = typeof output === "object" && output !== null
+		? (output as Record<string, unknown>).result
+		: undefined;
+	const browserPageId = typeof result === "object" && result !== null
+		? (result as Record<string, unknown>).browserPageId
+		: undefined;
+	if (typeof browserPageId !== "string") {
+		throw new Error(`orca tab create returned no browserPageId: ${createResult.stdout}`);
+	}
+
+	const switchResult = await pi.exec(
+		"orca",
+		["tab", "switch", "--page", browserPageId, "--focus"],
+		{ cwd },
+	);
+	assertExecSucceeded("orca tab switch", switchResult);
+}
+
+export async function openLinuxUrl(
+	pi: Pick<ExtensionAPI, "exec">,
+	url: string,
+	browser?: string,
+	launch: DetachedLauncher = spawnDetached,
+): Promise<void> {
+	const commands: [string, string[]][] = browser
+		? [[browser, [url]]]
+		: [
+			["xdg-open", [url]],
+			["sensible-browser", [url]],
+			["gio", ["open", url]],
+		];
+	const failures: string[] = [];
+
+	for (const [command, args] of commands) {
+		try {
+			await launch(command, args);
+			return;
+		} catch (error) {
+			failures.push(describeLaunchFailure(command, error));
+		}
+	}
+
+	const [fallbackCommand, fallbackArgs] = commands[0];
+	try {
+		const result = await pi.exec(fallbackCommand, fallbackArgs, { timeout: LINUX_BROWSER_EXEC_TIMEOUT_MS });
+		if (result.code === 0 && !result.killed) return;
+		failures.push(describeExecFailure(fallbackCommand, result));
+	} catch (error) {
+		failures.push(describeLaunchFailure(`${fallbackCommand} (pi.exec)`, error));
+	}
+
+	throw new Error(`Failed to open browser on Linux:\n${failures.map((failure) => `- ${failure}`).join("\n")}`);
 }
 
 async function openUrl(pi: ExtensionAPI, url: string, browser?: string): Promise<void> {
@@ -107,15 +256,74 @@ async function openUrl(pi: ExtensionAPI, url: string, browser?: string): Promise
 			result = await pi.exec("cmd", ["/c", "start", "", url]);
 		}
 	} else {
-		if (browser) {
-			result = await pi.exec(browser, [url]);
-		} else {
-			result = await pi.exec("xdg-open", [url]);
-		}
+		await openLinuxUrl(pi, url, browser);
+		return;
 	}
 	if (result.code !== 0) {
 		throw new Error(result.stderr || `Failed to open browser (exit code ${result.code})`);
 	}
+}
+
+// Under mosh SSH_CONNECTION is inherited (stale) and SSH_TTY is absent, so this
+// catches plain ssh and mosh sessions alike. Gates the remote hint and skips Glimpse;
+// a false positive (e.g. stale env in tmux) degrades to a browser tab plus the hint.
+function isRemoteSession(): boolean {
+	return Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY);
+}
+
+// The env heuristic can't see a user who started pi locally (e.g. Ghostty at the desk)
+// and later drives it over ssh/Moshi: the process env stays local. An active remote
+// login in utmp (`who` shows the client address in parens) marks that ambiguous case.
+function hasActiveRemoteLogin(): Promise<boolean> {
+	return new Promise((resolve) => {
+		execFile("who", { encoding: "utf8", timeout: 2000 }, (error, out) => {
+			if (error) {
+				resolve(false);
+				return;
+			}
+			resolve(/\(.+\)\s*$/m.test(out));
+		});
+	});
+}
+
+// Moshi's moshi-hook daemon owns a gateway on 127.0.0.1:24543; a live connection
+// is the same authoritative check the Moshi app itself uses.
+function probeMoshiGateway(): Promise<boolean> {
+	return new Promise((resolve) => {
+		const socket = net.connect({ host: "127.0.0.1", port: 24543 });
+		const done = (ok: boolean) => {
+			socket.destroy();
+			resolve(ok);
+		};
+		socket.setTimeout(300);
+		socket.once("connect", () => done(true));
+		socket.once("timeout", () => done(false));
+		socket.once("error", () => done(false));
+	});
+}
+
+type BrowserOpenOutcome =
+	| { status: "opened-on-host" }
+	| { status: "failed"; error: string };
+
+function remoteAccessHint(opts: { url: string; port: number; moshi: boolean; outcome: BrowserOpenOutcome }): string {
+	const lines = [
+		opts.outcome.status === "opened-on-host"
+			? "Interview opened on this host. If you're controlling this session remotely, open it from your own device:"
+			: "Couldn't open a browser here. Open the interview from your own device:",
+		`  ${opts.url}`,
+	];
+	if (opts.outcome.status === "failed") {
+		lines.push(`Browser launch failed: ${opts.outcome.error}`);
+	}
+	if (opts.moshi) {
+		lines.push("Moshi: tap the preview button in the terminal title bar and pick this server.");
+	}
+	lines.push(
+		`SSH: run \`ssh -L ${opts.port}:127.0.0.1:${opts.port} <this-host>\` on your local machine, then open the URL above.`,
+		"mosh can't forward ports - run that ssh command in a separate terminal."
+	);
+	return lines.join("\n");
 }
 
 interface InterviewDetails {
@@ -186,11 +394,13 @@ function mergeThemeConfig(
 	cwd: string
 ): InterviewThemeSettings {
 	const merged: InterviewThemeSettings = { ...(base ?? {}), ...(override ?? {}) };
+	const lightPath = resolveOptionalPath(merged.lightPath, cwd);
+	const darkPath = resolveOptionalPath(merged.darkPath, cwd);
 	return {
 		...merged,
 		toggleHotkey: merged.toggleHotkey ?? DEFAULT_THEME_HOTKEY,
-		lightPath: resolveOptionalPath(merged.lightPath, cwd),
-		darkPath: resolveOptionalPath(merged.darkPath, cwd),
+		...(lightPath !== undefined ? { lightPath } : {}),
+		...(darkPath !== undefined ? { darkPath } : {}),
 	};
 }
 
@@ -302,15 +512,15 @@ export function selectGenerateModels<T extends GenerateModelCandidate>(
 	return { primary: availableModels[0] ?? null, fallback: null };
 }
 
-export function buildAskModelsData(
-	availableModels: Model<Api>[],
-	currentModel: Model<Api> | null,
-	primaryModel: Model<Api> | null,
-	fallbackModel: Model<Api> | null,
+export function buildAskModelsData<T extends GenerateModelCandidate>(
+	availableModels: T[],
+	currentModel: T | null,
+	primaryModel: T | null,
+	fallbackModel: T | null,
 ): AskModelOption[] {
 	const models: AskModelOption[] = [];
 	const seen = new Set<string>();
-	const addModel = (model: Model<Api> | null) => {
+	const addModel = (model: T | null) => {
 		if (!model) return;
 		const value = `${model.provider}/${model.id}`;
 		if (seen.has(value)) return;
@@ -464,8 +674,8 @@ function normalizeGeneratedOptionValues(parsed: unknown): OptionValue[] {
 			if (!option || typeof option !== "object") {
 				return true;
 			}
-			return typeof (option as Record<string, unknown>).label !== "string"
-				|| (option as Record<string, unknown>).label.length > 0;
+			const label = (option as Record<string, unknown>).label;
+			return typeof label !== "string" || label.length > 0;
 		});
 
 	const validated = validateQuestions({
@@ -576,12 +786,11 @@ export function parseOptionInsight(text: string): OptionInsightResult {
 		? insight.bullets.filter((bullet): bullet is string => typeof bullet === "string" && bullet.trim().length > 0).map((bullet) => bullet.trim())
 		: [];
 
+	const suggestedText = typeof insight.suggestedText === "string" ? insight.suggestedText.trim() : "";
 	return {
 		summary: insight.summary.trim(),
-		bullets: bullets.length > 0 ? bullets : undefined,
-		suggestedText: typeof insight.suggestedText === "string" && insight.suggestedText.trim().length > 0
-			? insight.suggestedText.trim()
-			: undefined,
+		...(bullets.length > 0 ? { bullets } : {}),
+		...(suggestedText ? { suggestedText } : {}),
 	};
 }
 
@@ -645,12 +854,12 @@ export function loadSavedInterview(html: string, filePath: string): SavedQuestio
 	// Return validated questions plus saved interview metadata
 	return {
 		...validated,
-		savedAnswers,
-		savedOptionInsights,
-		optionKeysByQuestion,
-		savedAt: typeof raw.savedAt === "string" ? raw.savedAt : undefined,
-		wasSubmitted: typeof raw.wasSubmitted === "boolean" ? raw.wasSubmitted : undefined,
-		savedFrom,
+		...(savedAnswers !== undefined ? { savedAnswers } : {}),
+		...(savedOptionInsights !== undefined ? { savedOptionInsights } : {}),
+		...(optionKeysByQuestion !== undefined ? { optionKeysByQuestion } : {}),
+		...(typeof raw.savedAt === "string" ? { savedAt: raw.savedAt } : {}),
+		...(typeof raw.wasSubmitted === "boolean" ? { wasSubmitted: raw.wasSubmitted } : {}),
+		...(savedFrom !== undefined ? { savedFrom } : {}),
 	};
 }
 
@@ -661,10 +870,11 @@ function resolveAnswerPaths(
 ): ResponseItem[] {
 	return answers.map((ans) => {
 		const questionType = questionTypeById.get(ans.id);
+		const attachments = ans.attachments?.map((attachmentPath) => resolveImagePath(attachmentPath, baseDir));
 		return {
 			...ans,
 			value: questionType === "image" ? resolvePathValue(ans.value, baseDir) : ans.value,
-			attachments: ans.attachments?.map((attachmentPath) => resolveImagePath(attachmentPath, baseDir)),
+			...(attachments !== undefined ? { attachments } : {}),
 		};
 	});
 }
@@ -678,9 +888,9 @@ function resolveImagePath(p: string, baseDir: string): string {
 	return path.join(baseDir, expanded);
 }
 
-function resolvePathValue(value: string | string[], baseDir: string): string | string[] {
-	if (Array.isArray(value)) {
-		return value.map((v) => resolveImagePath(v, baseDir));
+function resolvePathValue(value: ResponseItem["value"], baseDir: string): ResponseItem["value"] {
+	if (Array.isArray(value) && value.every((item): item is string => typeof item === "string")) {
+		return value.map((item) => resolveImagePath(item, baseDir));
 	}
 	return typeof value === "string" && value ? resolveImagePath(value, baseDir) : value;
 }
@@ -758,19 +968,17 @@ export function buildAnsweredAgentResponseItems(
 		responseById.set(response.id, response);
 	}
 
-	return questions
-		.map((question) => {
-			const response = responseById.get(question.id);
-			if (!response || !hasResponseContent(response)) return null;
-			return {
-				id: question.id,
-				question: question.question,
-				type: question.type,
-				value: response.value,
-				attachments: response.attachments?.length ? [...response.attachments] : undefined,
-			} satisfies AgentResponseItem;
-		})
-		.filter((item): item is AgentResponseItem => item !== null);
+	return questions.flatMap((question): AgentResponseItem[] => {
+		const response = responseById.get(question.id);
+		if (!response || !hasResponseContent(response)) return [];
+		return [{
+			id: question.id,
+			question: question.question,
+			type: question.type,
+			value: response.value,
+			...(response.attachments?.length ? { attachments: [...response.attachments] } : {}),
+		}];
+	});
 }
 
 export function formatAnsweredResponsesForAgent(
@@ -817,7 +1025,7 @@ export default function (pi: ExtensionAPI) {
 		label: "Interview",
 		description:
 			"Present an interactive form to gather user responses. " +
-			"On macOS, opens in a native window (Glimpse); falls back to a browser tab elsewhere. " +
+			"Opens in a configured Orca browser tab, a native macOS window (Glimpse), or a standard browser. " +
 			"Use proactively when: choosing between multiple approaches, gathering requirements before implementation, " +
 			"exploring design tradeoffs, or when decisions have multiple dimensions worth discussing. " +
 			"Provides better UX than back-and-forth chat for structured input. " +
@@ -852,7 +1060,7 @@ export default function (pi: ExtensionAPI) {
 				);
 			}
 
-			if (typeof ctx.hasQueuedMessages === "function" && ctx.hasQueuedMessages()) {
+			if (ctx.hasPendingMessages()) {
 				return {
 					content: [{ type: "text", text: "Interview skipped - user has queued input." }],
 					details: { status: "cancelled", url: "", responses: [] },
@@ -871,7 +1079,7 @@ export default function (pi: ExtensionAPI) {
 					configuredGenerateModel = ctx.modelRegistry.find(
 						settings.generateModel.slice(0, slashIdx),
 						settings.generateModel.slice(slashIdx + 1),
-					);
+					) ?? null;
 				}
 			}
 
@@ -909,6 +1117,12 @@ export default function (pi: ExtensionAPI) {
 			let resolved = false;
 			let url = "";
 			const cleanup = () => {
+				// Close the native window on every finish path, not just abort: the form can
+				// complete from another client (e.g. Moshi's browser) while Glimpse is open.
+				if (glimpseWin) {
+					try { glimpseWin.close(); } catch {}
+					glimpseWin = null;
+				}
 				if (server) {
 					server.close();
 					server = null;
@@ -956,10 +1170,6 @@ export default function (pi: ExtensionAPI) {
 				};
 
 				const handleAbort = () => {
-					if (glimpseWin) {
-						try { glimpseWin.close(); } catch {}
-						glimpseWin = null;
-					}
 					finish("aborted");
 				};
 				signal?.addEventListener("abort", handleAbort, { once: true });
@@ -967,59 +1177,59 @@ export default function (pi: ExtensionAPI) {
 				let onGenerate: InterviewServerCallbacks["onGenerate"];
 				let onOptionInsight: InterviewServerCallbacks["onOptionInsight"];
 				if (generateModel) {
+					const completePrompt = async (
+						model: Model<Api>,
+						prompt: string,
+						generateSignal: AbortSignal,
+						systemPrompt = GENERATE_OPTIONS_SYSTEM_PROMPT,
+					) => {
+						const modelRef = formatModelRef(model);
+						const provider = ctx.modelRegistry.getProvider(model.provider);
+						if (!provider) throw new Error(`Provider not found for ${modelRef}`);
+
+						const [resolution, requestAuth] = await Promise.all([
+							ctx.modelRegistry.getProviderAuth(model.provider),
+							ctx.modelRegistry.getApiKeyAndHeaders(model),
+						]);
+						if (!resolution) throw new Error(`Provider is not configured for ${modelRef}`);
+						if (!requestAuth.ok) throw new Error(`${modelRef}: ${requestAuth.error}`);
+
+						const requestModel = resolution.auth.baseUrl
+							? { ...model, baseUrl: resolution.auth.baseUrl }
+							: model;
+						const response = await provider.stream(
+							requestModel,
+							createGenerateContext(prompt, systemPrompt),
+							{
+								...(requestAuth.apiKey !== undefined ? { apiKey: requestAuth.apiKey } : {}),
+								...(requestAuth.headers !== undefined ? { headers: requestAuth.headers } : {}),
+								...(resolution.env !== undefined ? { env: resolution.env } : {}),
+								signal: generateSignal,
+							},
+						).result();
+
+						return extractGenerateResponseText(modelRef, response);
+					};
+
 					const generateOptions = async <T>(
 						model: Model<Api>,
 						prompt: string,
 						generateSignal: AbortSignal,
 						parse: (text: string) => T,
-					) => {
-						const modelRef = formatModelRef(model);
-						const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-						if (!auth.ok) throw new Error(`${modelRef}: ${auth.error}`);
-						if (!auth.apiKey) throw new Error(`No API key for ${modelRef}`);
-
-						const response = await complete(
-							model,
-							createGenerateContext(prompt),
-							{ apiKey: auth.apiKey, headers: auth.headers, signal: generateSignal },
-						);
-
-						return parse(extractGenerateResponseText(modelRef, response));
-					};
+					) => parse(await completePrompt(model, prompt, generateSignal));
 
 					const reviewQuestion = async <T>(
 						model: Model<Api>,
 						prompt: string,
 						generateSignal: AbortSignal,
 						parse: (text: string) => T,
-					) => {
-						const modelRef = formatModelRef(model);
-						const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-						if (!auth.ok) throw new Error(`${modelRef}: ${auth.error}`);
-						if (!auth.apiKey) throw new Error(`No API key for ${modelRef}`);
-
-						const response = await complete(
-							model,
-							createGenerateContext(prompt, REVIEW_QUESTION_SYSTEM_PROMPT),
-							{ apiKey: auth.apiKey, headers: auth.headers, signal: generateSignal },
-						);
-
-						return parse(extractGenerateResponseText(modelRef, response));
-					};
+					) => parse(await completePrompt(model, prompt, generateSignal, REVIEW_QUESTION_SYSTEM_PROMPT));
 
 					const optionInsight = async (model: Model<Api>, prompt: string, generateSignal: AbortSignal) => {
 						const modelRef = formatModelRef(model);
-						const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-						if (!auth.ok) throw new Error(`${modelRef}: ${auth.error}`);
-						if (!auth.apiKey) throw new Error(`No API key for ${modelRef}`);
-
-						const response = await complete(
-							model,
-							createGenerateContext(prompt, OPTION_INSIGHT_SYSTEM_PROMPT),
-							{ apiKey: auth.apiKey, headers: auth.headers, signal: generateSignal },
+						const parsed = parseOptionInsight(
+							await completePrompt(model, prompt, generateSignal, OPTION_INSIGHT_SYSTEM_PROMPT),
 						);
-
-						const parsed = parseOptionInsight(extractGenerateResponseText(modelRef, response));
 						return { ...parsed, modelUsed: modelRef };
 					};
 
@@ -1243,14 +1453,14 @@ export default function (pi: ExtensionAPI) {
 						sessionId,
 						cwd: ctx.cwd,
 						timeout: timeoutSeconds,
-						port: settings.port,
-						verbose,
+						...(settings.port !== undefined ? { port: settings.port } : {}),
+						...(verbose !== undefined ? { verbose } : {}),
 						theme: themeConfig,
-						snapshotDir,
+						...(snapshotDir !== undefined ? { snapshotDir } : {}),
 						autoSaveOnSubmit: settings.autoSaveOnSubmit ?? true,
-						savedAnswers: questionsData.savedAnswers,
-						savedOptionInsights: questionsData.savedOptionInsights,
-						optionKeysByQuestion: questionsData.optionKeysByQuestion,
+						...(questionsData.savedAnswers !== undefined ? { savedAnswers: questionsData.savedAnswers } : {}),
+						...(questionsData.savedOptionInsights !== undefined ? { savedOptionInsights: questionsData.savedOptionInsights } : {}),
+						...(questionsData.optionKeysByQuestion !== undefined ? { optionKeysByQuestion: questionsData.optionKeysByQuestion } : {}),
 						canGenerate: generateModel !== null,
 						askModels,
 						defaultAskModel,
@@ -1261,8 +1471,8 @@ export default function (pi: ExtensionAPI) {
 							reason === "timeout"
 								? finish("timeout", partialResponses ?? [])
 								: finish("cancelled", partialResponses ?? [], reason),
-						onGenerate,
-						onOptionInsight,
+						...(onGenerate !== undefined ? { onGenerate } : {}),
+						...(onOptionInsight !== undefined ? { onOptionInsight } : {}),
 					}
 				)
 					.then(async (handle) => {
@@ -1316,31 +1526,85 @@ export default function (pi: ExtensionAPI) {
 									content: [{ type: "text", text: queuedSummary }],
 									details: { status: "queued", url, responses: [], queuedMessage },
 								});
-							} else if (pi.hasUI) {
-								pi.ui.notify(queuedSummary, "info");
+							} else {
+								ctx.ui.notify(queuedSummary, "info");
 							}
 						} else {
-							const glimpseOpenFn = os.platform() === "darwin" ? await getGlimpseOpen() : null;
+							// remoteLikely covers both the clear case (this process runs under ssh/mosh)
+							// and the ambiguous one (process started locally, but someone is ssh'd into
+							// this host right now - possibly the same human, via Moshi).
+							const remoteLikely = isRemoteSession() || await hasActiveRemoteLogin();
+							const emitHint = async (outcome: BrowserOpenOutcome): Promise<void> => {
+								const hint = remoteAccessHint({
+									url,
+									port: handle.port,
+									moshi: await probeMoshiGateway(),
+									outcome,
+								});
+								if (onUpdate) {
+									onUpdate({
+										content: [{ type: "text", text: hint }],
+										details: { status: "queued", url, responses: [], queuedMessage: hint },
+									});
+								} else {
+									ctx.ui.notify(hint, outcome.status === "failed" ? "warning" : "info");
+								}
+							};
+							// When only an active remote login suggests a remote user, they may still be at
+							// the desk, so keep the Glimpse window but print the access hint too.
+							const glimpseOpenFn = shouldAttemptGlimpse(settings.launcher, os.platform(), isRemoteSession())
+								? await getGlimpseOpen()
+								: null;
+							let glimpseFailure: string | null = null;
 							if (glimpseOpenFn) {
 								try {
-									glimpseWin = openInGlimpse(glimpseOpenFn, url, questionsData.title || "Interview");
+									glimpseWin = openInGlimpse(
+										glimpseOpenFn,
+										url,
+										questionsData.title || "Interview",
+										settings.glimpseFloating ?? false,
+									);
 									glimpseWin.on("closed", () => {
 										glimpseWin = null;
 										if (!resolved) {
 											finish("cancelled", [], "user");
 										}
 									});
+									if (remoteLikely) {
+										await emitHint({ status: "opened-on-host" });
+									}
 									return;
-								} catch {
+								} catch (err) {
 									glimpseWin = null;
+									glimpseFailure = describeLaunchFailure("glimpse window", err);
 								}
 							}
+							let openOutcome: BrowserOpenOutcome = { status: "opened-on-host" };
 							try {
-								await openUrl(pi, url, settings.browser);
+								if (settings.launcher === "orca") {
+									await openOrcaUrl(pi, url, ctx.cwd);
+								} else if (settings.launcher === "glimpse") {
+									throw new Error(
+										describeGlimpseUnavailable(
+											glimpseFailure ?? glimpseLoadError,
+											os.platform(),
+											isRemoteSession(),
+										),
+									);
+								} else {
+									await openUrl(pi, url, settings.browser);
+								}
 							} catch (err) {
-								cleanup();
-								const message = err instanceof Error ? err.message : String(err);
-								reject(new Error(`Failed to open browser: ${message}`));
+								if (resolved) return;
+								openOutcome = {
+									status: "failed",
+									error: err instanceof Error ? err.message : String(err),
+								};
+							}
+							// On macOS/Windows hosts open/start succeeds over ssh but opens on the host display,
+							// so remote-looking sessions also receive the hint after a successful launch.
+							if (openOutcome.status === "failed" || remoteLikely) {
+								await emitHint(openOutcome);
 							}
 						}
 					})
