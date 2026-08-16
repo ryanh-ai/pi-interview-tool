@@ -44,6 +44,12 @@ function findGlimpseMjs(): string | null {
 		const entry = path.join(globalRoot, "glimpseui", "src", "glimpse.mjs");
 		if (fs.existsSync(entry)) return entry;
 	} catch {}
+	// Global pnpm install
+	try {
+		const pnpmGlobal = execFileSync("pnpm", ["root", "-g"], { encoding: "utf-8" }).trim();
+		const entry = path.join(pnpmGlobal, "glimpseui", "src", "glimpse.mjs");
+		if (fs.existsSync(entry)) return entry;
+	} catch {}
 	return null;
 }
 
